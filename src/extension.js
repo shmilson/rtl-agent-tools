@@ -798,9 +798,9 @@ async function handleVersionUpgrade(context) {
 
     if (storedVersion && storedVersion !== localVersion) {
         console.log(`RTL: version changed ${storedVersion} → ${localVersion}, re-injecting...`);
-        restoreAllBackups();
-        // Re-inject with the new script even if no backup existed
-        // (reinjectAll strips old injection by MARKER and re-appends current script)
+        // reinjectAll strips the old injection by MARKER and appends the current script. Do not
+        // restore the backups first: it skips files without an injection, so nothing would be
+        // refreshed and the user would be asked to approve every agent again.
         reinjectAll(context.extensionPath);
     }
 
@@ -846,7 +846,7 @@ function createStatusBarItem(context) {
 async function activate(context) {
     console.log('RTL & Agent Tools: Activating...');
 
-    // Handle version upgrade (restore old injections before re-injecting)
+    // Handle version upgrade (refresh the injections of the previous version)
     await handleVersionUpgrade(context);
 
     // Create status bar item

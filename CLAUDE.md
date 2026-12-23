@@ -48,7 +48,14 @@ Nav ↑↓, Search 🔍, Auto-Resume ⏰, Copy conversation, Input-direction ⇔
 YOLO 💪, and the Claude account switch ⇄a / ⇄b. That last one is for the two-account setup
 in `~/.claude-accounts`: it shows only while the `account-badge` mod's status line is on
 screen (`[data-engine-status] > [title^="account-badge "]`), reads the session's account from
-it, and sends `/switch-account <account>` (a command of that mod) through the input box.
+it. On a click it (1) sends `/switch-account <account>` (a command of that mod), which marks where
+the next copy opens and shows `⇄ <account>` in the status line, (2) sends the official `/fork`, and
+(3) archives the old chat with the panel's own `archiveSession` and gives the copy the old title.
+Claude Code refuses to resume a session on another account, so the switch is always a copy; do not
+try to get around that. The panel's `{sessions, context}` come from the React root's props: if a
+Claude Code update renames them, the copy still opens and only the archiving is reported as failed.
+In an editor tab (`openNewInTab`) the copy opens in a new tab, found through `comms.openSessionIds`,
+and the old tab stays with a blank chat.
 State (YOLO delay, auto-resume on/off, quick prompts, border toggle, input-dir mode) is
 persisted in `localStorage`, so changes take effect without a reload.
 

@@ -1659,16 +1659,186 @@
     // ─── Claude account switch (⇄a / ⇄b) ───────────────────────────
     // For the two-account setup of ~/.claude-accounts and its account-badge mod: the mod's
     // status line under the prompt (title "account-badge plugin: 🟠 חשבון b · …") names the
-    // session's account, and its /switch-account command moves the session to the other one.
-    // Without that status line the button stays hidden, so nothing changes for anyone else.
+    // session's account. Without that status line the button stays hidden, so nothing changes
+    // for anyone else.
+    //
+    // Claude Code continues a session only on the account it belongs to, and offers a copy
+    // (/fork) for any other. So a switch is that copy, made in three steps:
+    //   1. /switch-account <x>, the mod's command, records that the next copy of this session
+    //      opens on x. The mod shows "⇄ x" in its status line once that is written
+    //   2. /fork, the panel's own command, opens the copy here in place of the session
+    //   3. the session it was copied from goes to the archive, with the function the session
+    //      list's Archive button calls. "Unarchive" there brings it back
+    // Step 3 needs the panel's app object. If a later version hides it, the switch still
+    // works and the old session just stays in the list.
     const ACCOUNT_OTHER = { a: 'b', b: 'a' };
+    let accountSwitch = null; // { target, cancelled } while a switch is on its way
 
-    function readSessionAccount() {
+    function readAccountStatus() {
         for (const el of document.querySelectorAll('[data-engine-status] > [title]')) {
             const title = el.getAttribute('title') || '';
             if (!title.startsWith('account-badge ')) continue;
             const m = title.match(/חשבון ([ab])(?=\s|$)/);
-            if (m) return m[1];
+            const ready = title.match(/⇄ ([ab])(?=\s|$)/);
+            if (m) return { acct: m[1], ready: ready ? ready[1] : null };
+        }
+        return null;
+    }
+
+    function readSessionAccount() {
+        const status = readAccountStatus();
+        return status ? status.acct : null;
+    }
+
+    /** The panel's own { sessions, context }, from the props of its top React component. */
+    function claudePanelApp() {
+        try {
+            for (const el of [document.getElementById('root'), document.body, ...document.body.children]) {
+                const key = el && Object.keys(el).find(k => k.startsWith('__reactContainer$'));
+                if (!key) continue;
+                const queue = [el[key].stateNode.current];
+                for (let i = 0; i < 300 && queue.length; i++) {
+                    const fiber = queue.shift();
+                    const props = fiber.memoizedProps;
+                    if (props && props.sessions && typeof props.sessions.archiveSession === 'function'
+                        && props.sessions.activeSession) return props;
+                    if (fiber.child) queue.push(fiber.child);
+                    if (fiber.sibling) queue.push(fiber.sibling);
+                }
+            }
+        } catch (e) { /* not the panel we know */ }
+        return null;
+    }
+
+    function activeClaudeSession() {
+        const app = claudePanelApp();
+        return (app && app.sessions.activeSession.value) || null;
+    }
+
+    /** Poll until check() returns something truthy. Resolves to it, or to null at the timeout. */
+    function waitUntil(check, timeoutMs, everyMs = 150) {
+        const end = Date.now() + timeoutMs;
+        return new Promise(resolve => {
+            (function tick() {
+                let got = null;
+                try { got = check(); } catch (e) { got = null; }
+                if (got) resolve(got);
+                else if (Date.now() >= end) resolve(null);
+                else setTimeout(tick, everyMs);
+            })();
+        });
+    }
+
+    function dialogButton(label) {
+        return Array.from(document.querySelectorAll('button'))
+            .find(b => b.offsetParent !== null && b.textContent.trim().replace(/^\d\s*|\s*\d$/g, '') === label);
+    }
+
+    function readInputText(inputEl) {
+        if (!inputEl) return '';
+        return ((inputEl.tagName === 'TEXTAREA' || inputEl.tagName === 'INPUT') ? inputEl.value : inputEl.textContent) || '';
+    }
+
+    function showAccountNotice(text) {
+        document.querySelectorAll('.rtl-acct-notice').forEach(el => el.remove());
+        const box = document.createElement('div');
+        box.className = 'rtl-acct-popup rtl-acct-notice yolo-settings-popup';
+        box.dir = 'rtl';
+        box.style.bottom = '40px';
+        box.style.right = '16px';
+        const line = document.createElement('div');
+        line.className = 'rtl-acct-hint';
+        line.textContent = text;
+        box.appendChild(line);
+        box.addEventListener('click', () => box.remove());
+        document.body.appendChild(box);
+        setTimeout(() => box.remove(), 12000);
+    }
+
+    async function switchAccount(target) {
+        if (accountSwitch) return;
+        const job = accountSwitch = { target, cancelled: false };
+        updateAccountButton();
+        try {
+            const problem = await runAccountSwitch(job);
+            if (problem) showAccountNotice(problem);
+        } catch (e) {
+            showAccountNotice(`המעבר לחשבון ${target} נעצר: ${e && e.message ? e.message : e}`);
+        } finally {
+            accountSwitch = null;
+            updateAccountButton();
+        }
+    }
+
+    /** Runs the switch. Returns what to tell the user, or null when all of it worked. */
+    async function runAccountSwitch(job) {
+        const { target } = job;
+        const source = activeClaudeSession();
+        const sourceId = source ? source.sessionId.value : null;
+        const app = claudePanelApp();
+        const sameSession = () => !source || activeClaudeSession() === source;
+
+        // 1. the mark. During an answer the command waits in the queue until the answer ends
+        const draft = readInputText(findActiveInput());
+        if (!sendCommandThroughInput(`/switch-account ${target}`)) return 'לא נמצאה תיבת הקלט של Claude Code.';
+        const marked = await waitUntil(() => {
+            if (job.cancelled || !sameSession()) return 'stop';
+            const status = readAccountStatus();
+            return status && status.ready === target
+                && !(source && source.turnRunningOrQueued) ? 'ready' : null;
+        }, 60 * 60 * 1000);
+        if (job.cancelled) return 'המעבר בוטל.';
+        if (marked !== 'ready') return `המעבר לחשבון ${target} לא הושלם. השיחה נשארה בחשבון שלה.`;
+        await waitUntil(() => null, 500); // lets the draft return to the input box
+
+        // 2. the copy
+        const inputEl = findActiveInput();
+        const pending = readInputText(inputEl) || draft;
+        const comms = app && app.context && app.context.comms;
+        const inTab = !!(comms && comms.connection.value && comms.connection.value.config.value
+            && comms.connection.value.config.value.openNewInTab);
+        const openIds = () => (comms && comms.openSessionIds && comms.openSessionIds.value) || [];
+        const openBefore = new Set(openIds());
+        replaceInputText(inputEl, '/fork');
+        await waitUntil(() => null, 100);
+        submitInput(inputEl);
+        let answered = false;
+        const copyId = await waitUntil(() => {
+            const move = !answered && dialogButton('Fork and move');
+            if (move) { answered = true; move.click(); }
+            // in an editor tab the copy opens in a tab of its own, and this one stays on the source
+            if (inTab) return openIds().find(id => id !== sourceId && !openBefore.has(id));
+            const now = activeClaudeSession();
+            if (sourceId) return now && now.sessionId.value !== sourceId && now.sessionId.value;
+            const status = readAccountStatus();
+            return status && status.acct === target && 'unknown';
+        }, 30000);
+        if (!copyId) return 'העותק לא נפתח. אפשר להקליד ‎/fork ולבחור Fork and move, והוא ייפתח בחשבון ' + target + '.';
+        if (!inTab && pending.trim()) {
+            await waitUntil(() => null, 300);
+            const box = findActiveInput();
+            if (box && !readInputText(box).trim()) {
+                replaceInputText(box, pending);
+                if (containsRTL(pending)) applyInputRTL(box);
+            }
+        }
+
+        // /fork adds "(fork)" to the title, so a few switches would pile them up
+        const title = ((source && source.summary && source.summary.value) || '').replace(/(\s*\(fork\))+$/, '');
+        if (title && copyId !== 'unknown' && typeof app.sessions.renameSession === 'function') {
+            try { await app.sessions.renameSession(copyId, title); } catch (e) { /* only the name */ }
+        }
+
+        // 3. the old session goes to the archive
+        if (!source || !app) return 'השיחה עברה. את השיחה הישנה לא הצלחתי להעביר לארכיון, והיא נשארה ברשימה.';
+        await app.sessions.archiveSession(source);
+        if (source.archived && source.archived.value === false) {
+            return 'השיחה עברה. את השיחה הישנה לא הצלחתי להעביר לארכיון, והיא נשארה ברשימה.';
+        }
+        if (inTab && pending.trim()) {
+            await waitUntil(() => null, 300);
+            const box = findActiveInput();
+            if (box && !readInputText(box).trim()) replaceInputText(box, pending);
         }
         return null;
     }
@@ -1676,6 +1846,13 @@
     function updateAccountButton() {
         const btn = document.getElementById('rtl-account-btn');
         if (!btn) return;
+        if (accountSwitch) {
+            btn.dataset.target = '';
+            btn.textContent = `⇄${accountSwitch.target}…`;
+            btn.title = `עובר לחשבון ${accountSwitch.target}. לחיצה מבטלת`;
+            btn.style.display = '';
+            return;
+        }
         const acct = readSessionAccount();
         const target = acct ? ACCOUNT_OTHER[acct] : undefined;
         if (!target) {
@@ -1686,7 +1863,7 @@
         if (btn.dataset.target !== target) {
             btn.dataset.target = target;
             btn.textContent = `⇄${target}`;
-            btn.title = `הסשן בחשבון ${acct}. לחיצה מעבירה אותו לחשבון ${target}`;
+            btn.title = `הסשן בחשבון ${acct}. לחיצה ממשיכה אותו בחשבון ${target}`;
         }
         btn.style.display = '';
     }
@@ -1696,12 +1873,12 @@
         if (popup && !popup.contains(ev.target) && ev.target.id !== 'rtl-account-btn') closeAccountPopup();
     }
     function closeAccountPopup() {
-        const ex = document.querySelector('.rtl-acct-popup');
-        if (ex) ex.remove();
+        document.querySelectorAll('.rtl-acct-popup').forEach(el => el.remove());
         document.removeEventListener('mousedown', onAcctOutsideClick, true);
     }
 
     function showAccountPopup() {
+        if (accountSwitch) { accountSwitch.cancelled = true; return; }
         if (document.querySelector('.rtl-acct-popup')) { closeAccountPopup(); return; }
         const acct = readSessionAccount();
         const target = acct ? ACCOUNT_OTHER[acct] : undefined;
@@ -1715,21 +1892,22 @@
 
         const title = document.createElement('div');
         title.className = 'rtl-acct-title';
-        title.textContent = `להעביר את הסשן לחשבון ${target}?`;
+        title.textContent = `להמשיך את השיחה בחשבון ${target}?`;
         const hint = document.createElement('div');
         hint.className = 'rtl-acct-hint';
-        hint.textContent = `התהליך של הסשן ייסגר, וההודעה הבאה שתשלח תמשיך את אותה שיחה בחשבון ${target}. `
-            + 'אם Claude באמצע תשובה, המעבר יקרה כשהיא תסתיים. משימות רקע שרצות עכשיו ייעצרו.';
+        hint.textContent = `השיחה תמשיך כאן בעותק ששייך לחשבון ${target}, והשיחה הנוכחית תעבור לארכיון. `
+            + `ההודעות הקודמות יישלחו דרך חשבון ${target}, ואם הוא של ארגון, המנהלים שלו עשויים לראות אותן. `
+            + 'אם Claude באמצע תשובה, המעבר יקרה כשהיא תסתיים. משימות רקע לא עוברות לעותק.';
 
         const row = document.createElement('div');
         row.className = 'rtl-acct-row';
         const yes = document.createElement('button');
         yes.className = 'rtl-qp-save';
-        yes.textContent = `כן, להחליף לחשבון ${target}`;
+        yes.textContent = `כן, להמשיך בחשבון ${target}`;
         yes.addEventListener('click', (e) => {
             e.preventDefault(); e.stopPropagation();
             closeAccountPopup();
-            sendCommandThroughInput(`/switch-account ${target}`);
+            switchAccount(target);
         });
         const no = document.createElement('button');
         no.className = 'rtl-qp-manage';
